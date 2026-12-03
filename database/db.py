@@ -185,6 +185,17 @@ def _check_upgrade_feasible(c):
             "time-safe migration mapping; refusing destructive upgrade"
         )
 
+    # Legacy pipeline_runs (created by core.log before V0.3) uses a different
+    # field set (run_id/stage/start_time/…). It cannot be safely mapped to the
+    # V0.3 pipeline_runs (name/status/started_at/finished_at/…) without
+    # explicit field-semantics evidence, so refuse destructive upgrade.
+    pipeline_cols = {r[1] for r in c.execute("PRAGMA table_info(pipeline_runs)")}
+    if pipeline_cols and ({"run_id", "stage", "start_time"} & pipeline_cols):
+        raise MigrationBlocked(
+            "legacy pipeline_runs uses an incompatible field set; refusing "
+            "destructive upgrade before any DDL changes the database"
+        )
+
 
 def init(db=None):
     c = connect(db)

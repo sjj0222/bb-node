@@ -21,7 +21,7 @@ def get_status():
   r=c.execute("""
    select stage,source,status,start_time,end_time,
           input_count,output_count,message
-   from pipeline_runs
+   from pipeline_logs
    where stage=?
    order by id desc
    limit 1
