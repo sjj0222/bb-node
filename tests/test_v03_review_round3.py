@@ -6,10 +6,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 
-# 在任何项目模块导入之前隔离 HOME，确保导入期副作用只发生在临时目录。
-_HOME_SANDBOX = tempfile.TemporaryDirectory(prefix="bbnode_status_home_")
-os.environ["HOME"] = _HOME_SANDBOX.name
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from database import db
@@ -24,22 +20,49 @@ CORE_TABLES = {
 
 
 class StatusLogDatabaseTests(unittest.TestCase):
+    """状态查询回归测试。
+
+    所有全局状态（HOME、core_log.log_db、db.DB、core_log.LOG_DB）都在
+    setUp 中保存原对象、在 tearDown 中恢复原对象，测试不污染同一进程
+    中后续运行的测试。
+    """
+
     def setUp(self):
+        # 保存原始全局状态（原函数对象，而非新 lambda）
+        self._orig_home = os.environ.get("HOME")
+        self._orig_log_db_func = core_log.log_db
+        self._orig_log_db_const = core_log.LOG_DB
+        self._orig_db = db.DB
+
+        # 建立临时 HOME 与临时数据库
+        self._home_sandbox = tempfile.TemporaryDirectory(prefix="bbnode_status_home_")
+        os.environ["HOME"] = self._home_sandbox.name
+
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "core.db")
-        self.old_db = db.DB
-        self.old_log_db = core_log.LOG_DB
+        self.log_db_path = os.path.join(self.tmp.name, "logs", "pipeline_logs.db")
+
         db.DB = self.db_path
-        core_log.LOG_DB = os.path.join(self.tmp.name, "logs", "pipeline_logs.db")
-        core_log.log_db = lambda: core_log.LOG_DB
+        core_log.LOG_DB = self.log_db_path
+        core_log.log_db = lambda: self.log_db_path
+
         db.init()
         core_log.init()
 
     def tearDown(self):
-        db.DB = self.old_db
-        core_log.LOG_DB = self.old_log_db
-        core_log.log_db = lambda: core_log.LOG_DB
+        # 恢复原函数对象（不是新 lambda）
+        core_log.log_db = self._orig_log_db_func
+        core_log.LOG_DB = self._orig_log_db_const
+        db.DB = self._orig_db
+
+        # 恢复原始 HOME
+        if self._orig_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._orig_home
+
         self.tmp.cleanup()
+        self._home_sandbox.cleanup()
 
     def _tables(self, path):
         c = sqlite3.connect(path)
@@ -78,10 +101,10 @@ class StatusLogDatabaseTests(unittest.TestCase):
 
         # 核心库仍然严格九张表，日志不在核心库
         self.assertEqual(sorted(CORE_TABLES), self._tables(self.db_path))
-        log_tables = self._tables(core_log.LOG_DB)
+        log_tables = self._tables(self.log_db_path)
         self.assertEqual(["pipeline_logs"], log_tables)
 
-        c = sqlite3.connect(core_log.LOG_DB)
+        c = sqlite3.connect(self.log_db_path)
         n = c.execute("SELECT count(*) FROM pipeline_logs WHERE stage='COLLECT'").fetchone()[0]
         c.close()
         self.assertEqual(1, n)
@@ -118,7 +141,7 @@ class StatusLogDatabaseTests(unittest.TestCase):
         self.assertIn("COLLECT", out)
         self.assertIn("OK", out)
         # Unified 查询必须来自核心库，而不是日志库
-        c = sqlite3.connect(core_log.LOG_DB)
+        c = sqlite3.connect(self.log_db_path)
         log_has_unified = c.execute(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='unified_snapshots'"
         ).fetchone()[0]
