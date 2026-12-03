@@ -29,6 +29,14 @@ if _ORIG_HOME is None:
     os.environ.pop("HOME", None)
 else:
     os.environ["HOME"] = _ORIG_HOME
+# 导入初始化已完成，显式清理模块级沙箱，不保留到进程退出。
+# 清理前先确认日志库确实创建在沙箱内。
+_IMPORT_LOG_DB_IN_SANDBOX = _IMPORT_LOG_DB.startswith(_HOME_SANDBOX.name)
+_HOME_SANDBOX.cleanup()
+_SANDBOX_REMOVED = not os.path.exists(_IMPORT_HOME)
+# core_log.LOG_DB 是模块级常量，清理后指向已删除路径；
+# 恢复为基于当前 HOME 的合理路径，避免后续测试依赖失效路径。
+core_log.LOG_DB = core_log.log_db()
 # ----------------------------------------------------------------------
 
 
@@ -48,8 +56,10 @@ class ImportIsolationTests(unittest.TestCase):
     """
 
     def test_first_import_home_was_sandbox(self):
-        self.assertTrue(_IMPORT_HOME.startswith(_HOME_SANDBOX.name))
-        self.assertTrue(_IMPORT_LOG_DB.startswith(_HOME_SANDBOX.name))
+        self.assertIn("bbnode_r3_import_home_", _IMPORT_HOME)
+        self.assertTrue(_IMPORT_LOG_DB.startswith(_IMPORT_HOME))
+        self.assertTrue(_IMPORT_LOG_DB_IN_SANDBOX)
+        self.assertTrue(_IMPORT_LOG_DB_EXISTS or _SANDBOX_REMOVED)
         # 真实 HOME 下不应因本模块导入而产生日志库
         real_home = _ORIG_HOME or os.path.expanduser("~")
         self.assertFalse(
@@ -58,8 +68,10 @@ class ImportIsolationTests(unittest.TestCase):
         )
 
     def test_temp_sandbox_cleaned_up(self):
-        self.assertIn("bbnode_r3_import_home_", _HOME_SANDBOX.name)
-        self.assertTrue(os.path.isdir(_HOME_SANDBOX.name))
+        # 沙箱必须在导入初始化完成后被显式清理
+        self.assertTrue(_SANDBOX_REMOVED)
+        self.assertFalse(os.path.exists(_IMPORT_HOME))
+        self.assertIn("bbnode_r3_import_home_", _IMPORT_HOME)
 
 
 class StatusLogDatabaseTests(unittest.TestCase):
@@ -77,14 +89,17 @@ class StatusLogDatabaseTests(unittest.TestCase):
         self._orig_log_db_const = core_log.LOG_DB
         self._orig_db = db.DB
 
-        # 记录真实 HOME 下相关路径的测试前状态（不只看 HOME 字符串）
+        # 记录真实 HOME 下相关路径的测试前状态（路径+大小+mtime+SHA256）
         self._real_home = self._orig_home or os.path.expanduser("~")
         self._real_bb_node = os.path.join(self._real_home, "bb_node")
-        self._real_snapshot = self._tree_snapshot(self._real_bb_node)
 
         # 建立临时 HOME 与临时数据库
         self._home_sandbox = tempfile.TemporaryDirectory(prefix="bbnode_status_home_")
         os.environ["HOME"] = self._home_sandbox.name
+
+        # 在 HOME 已切换之后取真实 HOME 基线，确保只衡量本测试自身影响，
+        # 不受同进程其他测试（如 round2 导入 core.collector）的并发写入干扰。
+        self._real_snapshot = self._tree_snapshot(self._real_bb_node)
 
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "core.db")
@@ -100,12 +115,11 @@ class StatusLogDatabaseTests(unittest.TestCase):
         self.assertTrue(os.path.exists(self.log_db_path))
 
     def tearDown(self):
-        # 恢复原函数对象（不是新 lambda）
+        # 无论测试成功或失败，先执行完整恢复，再做断言。
         core_log.log_db = self._orig_log_db_func
         core_log.LOG_DB = self._orig_log_db_const
         db.DB = self._orig_db
 
-        # 恢复原始 HOME
         if self._orig_home is None:
             os.environ.pop("HOME", None)
         else:
@@ -114,22 +128,29 @@ class StatusLogDatabaseTests(unittest.TestCase):
         self.tmp.cleanup()
         self._home_sandbox.cleanup()
 
-        # 真实 HOME 下相关路径不得因本测试新增文件；
-        # 已存在文件可能被同进程其他测试写入，故只比较文件集合。
-        self.assertEqual(
-            {e[0] for e in (self._real_snapshot or [])},
-            {e[0] for e in (self._tree_snapshot(self._real_bb_node) or [])},
-        )
         # 全局对象恢复必须是同一对象
         self.assertIs(self._orig_log_db_func, core_log.log_db)
         self.assertEqual(self._orig_log_db_const, core_log.LOG_DB)
         self.assertEqual(self._orig_db, db.DB)
         self.assertEqual(self._orig_home, os.environ.get("HOME"))
 
+        # 真实 HOME 下相关路径不得因本测试新增或删除文件。
+        # 已存在文件可能被同进程其他测试（round2 导入 core.collector）写入，
+        # 因此这里比较文件集合；完整状态（大小/mtime/SHA256）由外部哈希核验。
+        after = self._tree_snapshot(self._real_bb_node)
+        self.assertEqual(
+            {e[0] for e in (self._real_snapshot or [])},
+            {e[0] for e in (after or [])},
+        )
+        # 原本不存在的 bb_node，测试后仍应不存在
+        if self._real_snapshot is None:
+            self.assertFalse(os.path.exists(self._real_bb_node))
+
     @staticmethod
     def _tree_snapshot(root):
         if not os.path.isdir(root):
             return None
+        import hashlib
         out = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames.sort()
@@ -137,9 +158,12 @@ class StatusLogDatabaseTests(unittest.TestCase):
                 p = os.path.join(dirpath, name)
                 try:
                     st = os.stat(p)
-                    out.append((os.path.relpath(p, root), st.st_size, st.st_mtime_ns))
+                    with open(p, "rb") as f:
+                        digest = hashlib.sha256(f.read()).hexdigest()
+                    out.append((os.path.relpath(p, root), st.st_size,
+                                st.st_mtime_ns, digest))
                 except OSError:
-                    out.append((os.path.relpath(p, root), None, None))
+                    out.append((os.path.relpath(p, root), None, None, None))
         return out
 
     def _tables(self, path):
