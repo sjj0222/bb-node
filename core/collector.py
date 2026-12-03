@@ -51,7 +51,7 @@ NODE_ID=get_node_id()
 S=requests.Session()
 ADAPTER=BBAdapter()
 
-def get_page(page,typ):
+def fetch_response(page,typ):
     for n in range(3):
         try:
             ts=int(time.time()*1000)
@@ -93,17 +93,20 @@ def get_page(page,typ):
     return None
 
 def fetch(typ,name):
+    responses=[]
     matches={}
     page=1
 
     while True:
         print(name,"第",page,"页",flush=True)
 
-        j=get_page(page,typ)
+        j=fetch_response(page,typ)
 
         if not j:
             print(name,"失败",flush=True)
             break
+
+        responses.append(j)
 
         d=j.get("data") or {}
         rec=d.get("records") or []
@@ -122,7 +125,7 @@ def fetch(typ,name):
         page+=1
         time.sleep(1)
 
-    return matches
+    return matches,responses
 
 def parse(matches,source="bb"):
     rows=[]
@@ -235,7 +238,7 @@ def save(rows,source,run_id,started):
 
     return len(matches),len(rows)
 
-def save_new_layers(raw_matches,received_at):
+def save_new_layers(raw_matches,received_at,raw_refs=None):
     os.makedirs(RAW_DIR,exist_ok=True)
 
     total_norm=0
@@ -243,7 +246,9 @@ def save_new_layers(raw_matches,received_at):
     match_count=0
 
     for m in raw_matches.values():
-        raw_ref=ADAPTER.save_raw(m,RAW_DIR)
+        raw_ref=None
+        if raw_refs:
+            raw_ref=raw_refs.get(str(m.get("id")))
 
         records=ADAPTER.normalize(
             m,
@@ -295,7 +300,7 @@ def save_new_layers(raw_matches,received_at):
     }
 
 def run_type(typ,name):
-    started=int(time.time())
+    started=int(time.time()*1000)
 
     c=connect()
     cur=c.execute("""
@@ -311,7 +316,13 @@ def run_type(typ,name):
     log_id=start("COLLECT",name)
 
     try:
-        matches=fetch(typ,name)
+        matches,responses=fetch(typ,name)
+
+        raw_refs={}
+        for response in responses:
+            raw_ref=ADAPTER.save_raw(response,RAW_DIR)
+            for m in response.get("data",{}).get("records",[]):
+                raw_refs[str(m.get("id"))]=raw_ref
 
         received_at=int(time.time()*1000)
 
@@ -326,7 +337,8 @@ def run_type(typ,name):
 
         nl=save_new_layers(
             matches,
-            received_at
+            received_at,
+            raw_refs=raw_refs
         )
 
         finish(

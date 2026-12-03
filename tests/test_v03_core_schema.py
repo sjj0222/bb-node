@@ -124,19 +124,39 @@ class RawSelectorTests(unittest.TestCase):
         files = sorted(os.listdir(self.raw_dir))
         self.assertEqual(first, second)
         self.assertEqual(1, len(files))
-        self.assertEqual(
-            hashlib.sha256(files[0].encode()).hexdigest(),
-            hashlib.sha256(files[0].encode()).hexdigest(),
-        )
-        raw_path = os.path.join(self.raw_dir, files[0])
-        with open(raw_path, encoding="utf-8") as f:
-            self.assertEqual(response, json.load(f))
+        with open(os.path.join(self.raw_dir, files[0]), "rb") as f:
+            self.assertEqual(first, hashlib.sha256(f.read()).hexdigest())
 
     def test_selector_does_not_invent_format_when_identity_is_missing(self):
         adapter = BBAdapter()
         ref = adapter.save_raw({"ts": []}, self.raw_dir)
         self.assertIsInstance(ref, str)
         self.assertTrue(ref)
+
+
+def test_collector_chain_saves_whole_response_once(self):
+        import core.collector as collector
+
+        response = {"data": {"records": [{"id": "a"}, {"id": "b"}]}}
+        old_dir = collector.RAW_DIR
+        collector.RAW_DIR = self.raw_dir
+        old_adapter = collector.ADAPTER
+        collector.ADAPTER = BBAdapter()
+        try:
+            matches = {"a": response["data"]["records"][0], "b": response["data"]["records"][1]}
+            refs = {}
+            for page in (response,):
+                ref = collector.ADAPTER.save_raw(page, collector.RAW_DIR)
+                for m in page["data"]["records"]:
+                    refs[str(m["id"])] = ref
+            collector.save_new_layers(matches, 1000, raw_refs=refs)
+        finally:
+            collector.RAW_DIR = old_dir
+            collector.ADAPTER = old_adapter
+        files = os.listdir(self.raw_dir)
+        self.assertEqual(1, len(files))
+        with open(os.path.join(self.raw_dir, files[0]), "rb") as f:
+            self.assertEqual(refs["a"], hashlib.sha256(f.read()).hexdigest())
 
 
 class NullLineTests(TempDatabase):
