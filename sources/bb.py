@@ -13,7 +13,11 @@ class BBAdapter:
         text = json.dumps(match, ensure_ascii=False, sort_keys=True)
         ref = hashlib.sha256(text.encode()).hexdigest()
         path = os.path.join(raw_dir, ref + ".json")
-        if not os.path.exists(path):
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != ref:
+                    raise RuntimeError("RAW collision")
+        else:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
         return ref

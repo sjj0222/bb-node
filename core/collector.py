@@ -4,6 +4,7 @@ ROOT=os.path.expanduser("~/bb_node")
 sys.path.insert(0,ROOT)
 
 from database.db import connect,init,data_hash
+from database.pipeline_runs import start_run,finish_run
 from sources.bb import BBAdapter
 from mapping.match import make_canonical_id
 from mapping.service import auto_map
@@ -42,7 +43,7 @@ def get_node_id():
     with open(NODE_FILE,"w",encoding="utf-8") as f:
         json.dump({
             "node_id":nid,
-            "created_at":int(time.time())
+            "created_at":int(time.time()*1000)
         },f,ensure_ascii=False,indent=2)
 
     return nid
@@ -167,7 +168,7 @@ def parse(matches,source="bb"):
     return rows
 
 def save(rows,source,run_id,started):
-    now=int(time.time())
+    now=int(time.time()*1000)
     c=connect()
     matches=set()
 
@@ -227,7 +228,7 @@ def save(rows,source,run_id,started):
     SET finished_at=?,match_count=?,row_count=?,success=1
     WHERE id=?
     """,(
-        int(time.time()),
+        int(time.time()*1000),
         len(matches),
         len(rows),
         run_id
@@ -313,7 +314,7 @@ def run_type(typ,name):
     c.commit()
     c.close()
 
-    log_id=start("COLLECT",name)
+    log_id=start_run("COLLECT",run_id)
 
     try:
         matches,responses=fetch(typ,name)
@@ -341,11 +342,9 @@ def run_type(typ,name):
             raw_refs=raw_refs
         )
 
-        finish(
+        finish_run(
             log_id,"OK",
-            mc,rc,
-            "normalized=%s unified=%s" %
-            (nl["normalized"],nl["unified"])
+            error=None
         )
 
         return {
@@ -360,14 +359,14 @@ def run_type(typ,name):
 
     except Exception as e:
         error("COLLECT",e)
-        finish(log_id,"ERROR",0,0,str(e)[:200])
+        finish_run(log_id,"ERROR",error=str(e)[:200])
         c=connect()
         c.execute("""
         UPDATE collection_runs
         SET finished_at=?,success=0,error=?
         WHERE id=?
         """,(
-            int(time.time()),
+            int(time.time()*1000),
             str(e)[:500],
             run_id
         ))

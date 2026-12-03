@@ -9,6 +9,10 @@ DB = os.path.join(BASE, "data", "bb.db")
 
 SCHEMA_VERSION = 3
 
+
+class MigrationBlocked(RuntimeError):
+    """Raised when an existing database cannot be upgraded without data loss."""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes(
     node_id TEXT PRIMARY KEY,
@@ -155,11 +159,17 @@ def connect(db=None):
 
 def init(db=None):
     c = connect(db)
-    c.executescript(SCHEMA)
-    _upgrade_existing(c)
-    c.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
-    c.commit()
-    c.close()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        c.executescript(SCHEMA)
+        _upgrade_existing(c)
+        c.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 
 
 def _upgrade_existing(c):
@@ -173,34 +183,14 @@ def _upgrade_existing(c):
         if cols and column not in cols:
             c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
 
-    # Recreate legacy tables only when their old definition lacks the new
-    # identity/quote shape. Copy every old row; never delete history.
+    # Legacy market_mappings contains quote fields whose event-time semantics
+    # are not defined. Never drop them or guess a unified_snapshots mapping.
     market_cols = {r[1] for r in c.execute("PRAGMA table_info(market_mappings)")}
     if market_cols and ({"line_raw", "line", "odds"} & market_cols):
-        c.executescript("""
-        ALTER TABLE market_mappings RENAME TO market_mappings_legacy;
-        CREATE TABLE market_mappings(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            source TEXT NOT NULL,
-            canonical_match_id TEXT,
-            source_match_id TEXT NOT NULL,
-            source_market_id TEXT NOT NULL,
-            market_type TEXT NOT NULL,
-            period TEXT,
-            side TEXT,
-            option TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            UNIQUE(source,source_match_id,source_market_id,option)
-        );
-        INSERT INTO market_mappings(
-            source,canonical_match_id,source_match_id,source_market_id,
-            market_type,period,side,option,created_at,updated_at)
-        SELECT source,canonical_match_id,source_match_id,source_market_id,
-               market_type,period,side,option,created_at,updated_at
-        FROM market_mappings_legacy;
-        DROP TABLE market_mappings_legacy;
-        """)
+        raise MigrationBlocked(
+            "legacy market_mappings quote fields require an explicit, "
+            "time-safe migration mapping; refusing destructive upgrade"
+        )
 
 
 def data_hash(row):
