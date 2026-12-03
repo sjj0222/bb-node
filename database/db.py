@@ -157,11 +157,46 @@ def connect(db=None):
     return c
 
 
+def _split_schema(schema):
+    """Split DDL script into individual statements for transaction-safe execution.
+
+    sqlite3.Connection.executescript() implicitly commits any pending transaction,
+    so BEGIN IMMEDIATE before it is ineffective. We split on ';' and execute each
+    statement individually within the same transaction.
+    """
+    statements = []
+    for part in schema.split(";"):
+        stmt = part.strip()
+        if stmt:
+            statements.append(stmt)
+    return statements
+
+
+def _check_upgrade_feasible(c):
+    """Validate legacy schema before any DDL is executed.
+
+    Raises MigrationBlocked if legacy market_mappings contains quote fields
+    whose event-time semantics cannot be proven safe for migration.
+    """
+    market_cols = {r[1] for r in c.execute("PRAGMA table_info(market_mappings)")}
+    if market_cols and ({"line_raw", "line", "odds"} & market_cols):
+        raise MigrationBlocked(
+            "legacy market_mappings quote fields require an explicit, "
+            "time-safe migration mapping; refusing destructive upgrade"
+        )
+
+
 def init(db=None):
     c = connect(db)
     try:
         c.execute("BEGIN IMMEDIATE")
-        c.executescript(SCHEMA)
+        # Validate feasibility BEFORE any DDL changes the database.
+        _check_upgrade_feasible(c)
+        # Execute schema statements individually within the same transaction.
+        # executescript() would implicitly commit, breaking atomicity.
+        for stmt in _split_schema(SCHEMA):
+            c.execute(stmt)
+        # Additive column migrations only, after feasibility is proven.
         _upgrade_existing(c)
         c.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
         c.commit()
@@ -173,7 +208,11 @@ def init(db=None):
 
 
 def _upgrade_existing(c):
-    """Add V0.3 tables/columns without dropping or rewriting existing rows."""
+    """Add safe additive columns without dropping or rewriting existing rows.
+
+    Called only after _check_upgrade_feasible() has proven the legacy schema
+    contains no legacy quote fields that require unsafe migration.
+    """
     for table, column, decl in (
         ("market_mappings", "side", "TEXT"),
         ("unified_snapshots", "raw_ref", "TEXT"),
@@ -182,15 +221,6 @@ def _upgrade_existing(c):
         cols = {r[1] for r in c.execute("PRAGMA table_info(%s)" % table)}
         if cols and column not in cols:
             c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, decl))
-
-    # Legacy market_mappings contains quote fields whose event-time semantics
-    # are not defined. Never drop them or guess a unified_snapshots mapping.
-    market_cols = {r[1] for r in c.execute("PRAGMA table_info(market_mappings)")}
-    if market_cols and ({"line_raw", "line", "odds"} & market_cols):
-        raise MigrationBlocked(
-            "legacy market_mappings quote fields require an explicit, "
-            "time-safe migration mapping; refusing destructive upgrade"
-        )
 
 
 def data_hash(row):
