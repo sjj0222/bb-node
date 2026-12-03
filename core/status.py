@@ -1,6 +1,8 @@
+import os
 import sqlite3
 
-DB="data/bb.db"
+from database import db as core_db
+from core import log as core_log
 
 STAGES=[
  "COLLECT",
@@ -11,8 +13,19 @@ STAGES=[
  "DECISION"
 ]
 
+
+def core_db_path():
+    """Core V0.3 database path, resolved at call time (HOME may be isolated)."""
+    return core_db.DB
+
+
+def log_db_path():
+    """Independent log database path from core.log, resolved at call time."""
+    return core_log.log_db()
+
+
 def get_status():
- c=sqlite3.connect(DB)
+ c=sqlite3.connect(log_db_path())
  c.row_factory=sqlite3.Row
 
  out=[]
@@ -63,7 +76,7 @@ def get_status():
 def print_status():
  import time
 
- c=sqlite3.connect(DB)
+ c=sqlite3.connect(core_db_path())
 
  r=c.execute(
   "select max(received_at),count(*) from unified_snapshots"
