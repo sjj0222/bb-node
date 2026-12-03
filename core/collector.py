@@ -1,7 +1,12 @@
 import os,time,hashlib,requests,sys,json,uuid
 
-ROOT=os.path.expanduser("~/bb_node")
-sys.path.insert(0,ROOT)
+def base_dir():
+    """Resolve at call time so an isolated HOME is honoured."""
+    return os.path.expanduser("~/bb_node")
+
+
+ROOT = base_dir()
+sys.path.insert(0, ROOT)
 
 from database.db import connect,init,data_hash
 from database.pipeline_runs import start_run,finish_run
@@ -23,15 +28,22 @@ TARGET={
 
 VERSION="0.1.0"
 PROTOCOL="1"
-NODE_FILE=os.path.join(ROOT,"config","node.json")
-RAW_DIR=os.path.join(ROOT,"data","raw","bb")
+def node_file():
+    return os.path.join(base_dir(),"config","node.json")
+
+def raw_dir():
+    return os.path.join(base_dir(),"data","raw","bb")
+
+NODE_FILE=node_file()
+RAW_DIR=raw_dir()
 
 def get_node_id():
-    os.makedirs(os.path.dirname(NODE_FILE),exist_ok=True)
+    path = node_file()
+    os.makedirs(os.path.dirname(path),exist_ok=True)
 
-    if os.path.exists(NODE_FILE):
+    if os.path.exists(path):
         try:
-            with open(NODE_FILE,encoding="utf-8") as f:
+            with open(path,encoding="utf-8") as f:
                 x=json.load(f)
             if x.get("node_id"):
                 return x["node_id"]
@@ -40,7 +52,7 @@ def get_node_id():
 
     nid="NODE-"+uuid.uuid4().hex[:16]
 
-    with open(NODE_FILE,"w",encoding="utf-8") as f:
+    with open(path,"w",encoding="utf-8") as f:
         json.dump({
             "node_id":nid,
             "created_at":int(time.time()*1000)
@@ -240,7 +252,6 @@ def save(rows,source,run_id,started):
     return len(matches),len(rows)
 
 def save_new_layers(raw_matches,received_at,raw_refs=None):
-    os.makedirs(RAW_DIR,exist_ok=True)
 
     total_norm=0
     total_unified=0
@@ -321,7 +332,7 @@ def run_type(typ,name):
 
         raw_refs={}
         for response in responses:
-            raw_ref=ADAPTER.save_raw(response,RAW_DIR)
+            raw_ref=ADAPTER.save_raw(response,raw_dir())
             for m in response.get("data",{}).get("records",[]):
                 raw_refs[str(m.get("id"))]=raw_ref
 

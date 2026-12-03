@@ -2,10 +2,17 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+
+# 在任何项目模块导入之前隔离 HOME，确保 core.collector / core.log 的
+# 导入期副作用（node.json、日志、数据库）只发生在临时目录，
+# 绝不触碰用户真实的 ~/bb_node。
+_HOME_SANDBOX = tempfile.TemporaryDirectory(prefix="bbnode_home_")
+os.environ["HOME"] = _HOME_SANDBOX.name
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -118,6 +125,7 @@ class CollectorChainTests(unittest.TestCase):
         page3 = {"success": True, "data": {"records": [], "total": 3, "size": 2}}
         old_raw, old_adapter = collector.RAW_DIR, collector.ADAPTER
         collector.RAW_DIR, collector.ADAPTER = self.raw_dir, BBAdapter()
+        collector.raw_dir = lambda: self.raw_dir
         try:
             with mock.patch.object(collector, "fetch_response", side_effect=[page1, page2, page3, page1, page2, page3]), \
                  mock.patch.object(collector, "start_run", return_value=1) as start_mock, \
@@ -127,6 +135,7 @@ class CollectorChainTests(unittest.TestCase):
                 collector.run_type(3, "test")
         finally:
             collector.RAW_DIR, collector.ADAPTER = old_raw, old_adapter
+            collector.raw_dir = lambda: old_raw
         files = sorted(os.listdir(self.raw_dir))
         self.assertEqual(3, len(files))
 
@@ -239,102 +248,120 @@ class CollectionTimeTests(unittest.TestCase):
         self.assertGreater(row["finished_at"], row["started_at"])
 
 
+
+
+
 class ColdStartCollectorTests(unittest.TestCase):
-    """模拟真正的新安装环境：隔离临时 HOME/数据库，导入 core.collector
-    后不得产生旧版 pipeline_runs 表，pipeline_runs 必须符合 V0.3 Schema。"""
+    """真正的冷启动：独立子进程 + 独立 HOME，导入 core.collector 前后
+    只允许在临时 HOME 下产生文件，核心库严格九张表，日志库独立。"""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.db_path = os.path.join(self.tmp.name, "cold.db")
-        self.raw_dir = os.path.join(self.tmp.name, "raw")
+        self.home = os.path.join(self.tmp.name, "home")
+        os.makedirs(self.home, exist_ok=True)
+        self.project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run(self):
+        script = (
+            "import os, sys\n"
+            "os.environ['HOME'] = sys.argv[1]\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "exec(open(sys.argv[3]).read())\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", script, self.home, self.project_root,
+             os.path.join(self.project_root, "tests", "_cold_start_child.py")],
+            capture_output=True, text=True, timeout=120,
+        )
+
+    def test_cold_start_isolated_home_and_nine_tables(self):
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        out = dict(
+            (k, v) for k, v in (
+                line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line
+            )
+        )
+        print(proc.stdout)
+        self.assertEqual(self.home, out["HOME"])
+        self.assertEqual("False", out["BB_NODE_EXISTS_BEFORE"])
+        root = os.path.join(self.home, "bb_node")
+        self.assertTrue(out["BB_NODE_EXISTS_AFTER_IMPORT"] == "True")
+        self.assertEqual(root, os.path.dirname(os.path.dirname(out["NODE_FILE"])))
+        self.assertEqual(out["CORE_DB"], os.path.join(root, "data", "bb.db"))
+        self.assertEqual(out["LOG_DB"], os.path.join(root, "data", "logs", "pipeline_logs.db"))
+        self.assertNotEqual(out["CORE_DB"], out["LOG_DB"])
+        tables = json.loads(out["CORE_TABLES"])
+        self.assertEqual(9, len(tables), tables)
+        self.assertNotIn("pipeline_logs", tables)
+        expected = {"id", "name", "status", "started_at", "finished_at",
+                    "collection_run_id", "error"}
+        self.assertTrue(expected <= set(json.loads(out["PIPELINE_RUNS_COLS"])))
+        self.assertEqual(["pipeline_logs"], json.loads(out["LOG_DB_TABLES"]))
+        for path in json.loads(out["FILES"]):
+            self.assertTrue(path.startswith(root), path)
+
+    def test_cold_start_collector_lifecycle_normal_and_error(self):
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        out = dict(
+            (k, v) for k, v in (
+                line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line
+            )
+        )
+        print(proc.stdout)
+        self.assertEqual("True", out["RUN_OK"])
+        self.assertEqual("raised", out["RUN_FAIL"])
+        cr = json.loads(out["COLLECTION_RUNS"])
+        pr = json.loads(out["PIPELINE_RUNS"])
+        self.assertEqual(2, len(cr))
+        self.assertEqual(2, len(pr))
+        for row in cr:
+            self.assertGreater(row["started_at"], 10 ** 12)
+            self.assertGreater(row["finished_at"], 10 ** 12)
+        self.assertEqual({r["collection_run_id"] for r in pr}, {r["id"] for r in cr})
+        self.assertEqual(["OK", "ERROR"], [r["status"] for r in pr])
+        for row in pr:
+            self.assertGreater(row["started_at"], 10 ** 12)
+            self.assertGreater(row["finished_at"], 10 ** 12)
+
+
+class CoreDatabaseBoundaryTests(unittest.TestCase):
+    """核心库必须严格九张表；日志写入不得改变核心库表集合。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "core.db")
+        self.log_dir = os.path.join(self.tmp.name, "logs")
         self.old_db = db.DB
+        self.old_log_db = __import__("core.log", fromlist=["LOG_DB"]).LOG_DB
         db.DB = self.db_path
 
     def tearDown(self):
         db.DB = self.old_db
         self.tmp.cleanup()
 
-    def test_cold_start_pipeline_runs_matches_v03_schema(self):
-        import core.collector as collector
-        # 全新数据库：init() 之前不得已存在 pipeline_runs
-        if os.path.exists(self.db_path):
-            os.unlink(self.db_path)
-
-        # 执行 V0.3 初始化
+    def test_core_database_has_exactly_nine_tables_and_log_db_is_separate(self):
+        import core.log as clog
+        clog.init()
         db.init()
-
         c = sqlite3.connect(self.db_path)
-        c.row_factory = sqlite3.Row
-        cols = [r["name"] for r in c.execute("PRAGMA table_info(pipeline_runs)")]
-        indexes = [r["name"] for r in c.execute(
-            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='pipeline_runs'"
-        )]
-        user_version = c.execute("PRAGMA user_version").fetchone()[0]
+        tables = sorted(r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
         c.close()
-
-        expected = {
-            "id", "name", "status", "started_at", "finished_at",
-            "collection_run_id", "error",
-        }
-        self.assertTrue(expected <= set(cols), cols)
-        # 旧版字段不得出现
-        self.assertNotIn("run_id", cols)
-        self.assertNotIn("stage", cols)
-        self.assertNotIn("start_time", cols)
-        self.assertIn("idx_pipeline_runs_time", indexes)
-        self.assertEqual(3, user_version)
-
-    def test_cold_start_collector_lifecycle_normal_and_error(self):
-        import core.collector as collector
-        page_ok = {"success": True, "data": {"records": [], "total": 0, "size": 50}}
-        old_db = db.DB
-        old_raw = collector.RAW_DIR
-        db.DB = self.db_path
-        collector.RAW_DIR = self.raw_dir
-        try:
-            db.init()
-
-            # 正常采集
-            with mock.patch.object(collector, "fetch_response", return_value=page_ok), \
-                 mock.patch.object(collector, "error"):
-                result = collector.run_type(3, "ok")
-            self.assertTrue(result["success"])
-
-            # 异常采集
-            with mock.patch.object(collector, "fetch_response", side_effect=RuntimeError("boom")), \
-                 mock.patch.object(collector, "error"):
-                with self.assertRaises(RuntimeError):
-                    collector.run_type(3, "fail")
-        finally:
-            db.DB = old_db
-            collector.RAW_DIR = old_raw
-
+        self.assertEqual(9, len(tables), tables)
+        self.assertNotIn("pipeline_logs", tables)
+        clog.start("COLLECT", "bb")
         c = sqlite3.connect(self.db_path)
-        c.row_factory = sqlite3.Row
-        cr_rows = c.execute(
-            "SELECT id,started_at,finished_at,success FROM collection_runs ORDER BY id"
-        ).fetchall()
-        pr_rows = c.execute(
-            "SELECT name,status,started_at,finished_at,collection_run_id "
-            "FROM pipeline_runs ORDER BY id"
-        ).fetchall()
+        after = sorted(r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
         c.close()
-
-        self.assertEqual(2, len(cr_rows))
-        self.assertEqual(2, len(pr_rows))
-        for row in cr_rows:
-            self.assertGreater(row["started_at"], 10**12)
-            self.assertGreater(row["finished_at"], 10**12)
-        # 关联证据：两条 pipeline_runs 均指向对应的 collection_runs
-        self.assertEqual({r["collection_run_id"] for r in pr_rows},
-                         {r["id"] for r in cr_rows})
-        self.assertEqual(pr_rows[0]["status"], "OK")
-        self.assertEqual(pr_rows[1]["status"], "ERROR")
-        # 无孤立 running 记录
-        self.assertEqual(
-            0,
-            len([r for r in pr_rows if r["status"] == "running"]),
-        )
+        self.assertEqual(tables, after)
+        self.assertNotEqual(self.db_path, clog.log_db())
+        self.assertTrue(os.path.exists(clog.log_db()))
 
 
 def _capture_database_state(path):
@@ -416,6 +443,63 @@ class LegacyPipelineRunsMigrationTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_missing_side_column_blocks_before_any_column_add(self):
+        path = os.path.join(self.tmp.name, "no_side.db")
+        c = sqlite3.connect(path)
+        c.executescript("""
+        CREATE TABLE nodes(node_id TEXT PRIMARY KEY,created_at INTEGER NOT NULL,last_seen INTEGER NOT NULL,app_version TEXT,protocol_version TEXT);
+        CREATE TABLE matches(match_id TEXT PRIMARY KEY,league_id INTEGER,league TEXT,begin_time TEXT,home TEXT,away TEXT,source TEXT,status TEXT,updated_at INTEGER);
+        CREATE TABLE markets(market_id TEXT PRIMARY KEY,match_id TEXT NOT NULL,mty TEXT,pe TEXT,updated_at INTEGER);
+        CREATE TABLE collection_runs(id INTEGER PRIMARY KEY AUTOINCREMENT,started_at INTEGER NOT NULL,finished_at INTEGER,source TEXT,match_count INTEGER DEFAULT 0,row_count INTEGER DEFAULT 0,success INTEGER DEFAULT 0,error TEXT);
+        CREATE TABLE snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT,collection_run_id INTEGER,match_id TEXT NOT NULL,market_id TEXT NOT NULL,option_index INTEGER NOT NULL,option TEXT,line TEXT,odds TEXT,collected_at INTEGER NOT NULL,node_id TEXT NOT NULL,data_hash TEXT NOT NULL);
+        CREATE TABLE market_mappings(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            canonical_match_id TEXT,
+            source_match_id TEXT NOT NULL,
+            source_market_id TEXT NOT NULL,
+            market_type TEXT NOT NULL,
+            period TEXT,
+            line_raw TEXT,
+            line REAL,
+            option TEXT NOT NULL,
+            odds REAL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(source,source_match_id,source_market_id,option)
+        );
+        CREATE INDEX idx_market_canonical ON market_mappings(canonical_match_id);
+        CREATE INDEX idx_market_type ON market_mappings(market_type,period);
+        INSERT INTO matches(match_id,home,away) VALUES ('old','A','B');
+        INSERT INTO market_mappings(source,canonical_match_id,source_match_id,source_market_id,market_type,period,line_raw,line,option,odds,created_at,updated_at)
+        VALUES
+          ('bb','cm1','m1','mk1','1000','1001','-0.5',-0.5,'A',1.9,1,1),
+          ('bb',NULL,'m2','mk2','1007','1001','0/0.5',0.25,'B',1.8,2,2);
+        """)
+        c.commit()
+        c.close()
+
+        before = _capture_database_state(path)
+        old = db.DB
+        db.DB = path
+        try:
+            with self.assertRaises(db.MigrationBlocked):
+                db.init()
+        finally:
+            db.DB = old
+        after = _capture_database_state(path)
+
+        self.assertEqual(before["tables"], after["tables"])
+        self.assertEqual(before["columns"], after["columns"])
+        self.assertEqual(before["indexes"], after["indexes"])
+        self.assertEqual(before["records"], after["records"])
+        self.assertEqual(before["user_version"], after["user_version"])
+        self.assertNotIn("side", after["columns"]["market_mappings"] and
+                         [c["name"] for c in after["columns"]["market_mappings"]])
+        self.assertNotIn("market_mappings_legacy", after["tables"])
+        self.assertEqual(2, len(after["records"]["market_mappings"]))
+        self.assertNotEqual(3, after["user_version"])
 
     def test_legacy_pipeline_runs_blocks_migration_and_database_unchanged(self):
         old = db.DB

@@ -4,8 +4,17 @@ import os
 import sqlite3
 import time
 
-BASE = os.path.expanduser("~/bb_node")
-DB = os.path.join(BASE, "data", "bb.db")
+def base_dir():
+    """Resolve the base directory at call time so tests can isolate HOME."""
+    return os.path.expanduser("~/bb_node")
+
+
+def db_path():
+    return os.path.join(base_dir(), "data", "bb.db")
+
+
+BASE = base_dir()
+DB = db_path()
 
 SCHEMA_VERSION = 3
 
