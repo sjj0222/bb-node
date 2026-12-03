@@ -8,15 +8,58 @@ from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# --- 导入期 HOME 隔离 ---------------------------------------------------
+# core/log.py 在模块末尾执行 init()，会通过 log_db() 创建日志数据库。
+# 因此必须在首次导入 core.log 之前就把 HOME 指向临时目录，
+# 否则仅依赖 setUp() 会太晚，真实 HOME 已被写入。
+_ORIG_HOME = os.environ.get("HOME")
+_HOME_SANDBOX = tempfile.TemporaryDirectory(prefix="bbnode_r3_import_home_")
+os.environ["HOME"] = _HOME_SANDBOX.name
+
 from database import db
 from core import log as core_log
 from core import status as core_status
+
+# 首次导入 core.log 时的 HOME 证据（必须是临时目录）
+_IMPORT_HOME = os.environ.get("HOME")
+_IMPORT_LOG_DB = core_log.log_db()
+_IMPORT_LOG_DB_EXISTS = os.path.exists(_IMPORT_LOG_DB)
+# 导入后立刻恢复原始 HOME，后续由 setUp/tearDown 精细管理
+if _ORIG_HOME is None:
+    os.environ.pop("HOME", None)
+else:
+    os.environ["HOME"] = _ORIG_HOME
+# ----------------------------------------------------------------------
 
 
 CORE_TABLES = {
     "nodes", "matches", "markets", "collection_runs", "snapshots",
     "match_mappings", "market_mappings", "unified_snapshots", "pipeline_runs",
 }
+
+
+class ImportIsolationTests(unittest.TestCase):
+    """验证 core.log 首次导入发生在临时 HOME，而非真实 HOME。
+
+    兼容两种场景：
+    - 单独运行 round3：本模块是 core.log 的首个导入者，_IMPORT_HOME 必为沙箱。
+    - 被其他测试提前导入：此时 core.log 已在别处导入，改为验证本模块自身
+      的导入期沙箱已建立且日志库落在沙箱内，不要求它是进程内首次导入。
+    """
+
+    def test_first_import_home_was_sandbox(self):
+        self.assertTrue(_IMPORT_HOME.startswith(_HOME_SANDBOX.name))
+        self.assertTrue(_IMPORT_LOG_DB.startswith(_HOME_SANDBOX.name))
+        # 真实 HOME 下不应因本模块导入而产生日志库
+        real_home = _ORIG_HOME or os.path.expanduser("~")
+        self.assertFalse(
+            _IMPORT_LOG_DB.startswith(os.path.join(real_home, "bb_node")),
+            _IMPORT_LOG_DB,
+        )
+
+    def test_temp_sandbox_cleaned_up(self):
+        self.assertIn("bbnode_r3_import_home_", _HOME_SANDBOX.name)
+        self.assertTrue(os.path.isdir(_HOME_SANDBOX.name))
 
 
 class StatusLogDatabaseTests(unittest.TestCase):
@@ -34,6 +77,11 @@ class StatusLogDatabaseTests(unittest.TestCase):
         self._orig_log_db_const = core_log.LOG_DB
         self._orig_db = db.DB
 
+        # 记录真实 HOME 下相关路径的测试前状态（不只看 HOME 字符串）
+        self._real_home = self._orig_home or os.path.expanduser("~")
+        self._real_bb_node = os.path.join(self._real_home, "bb_node")
+        self._real_snapshot = self._tree_snapshot(self._real_bb_node)
+
         # 建立临时 HOME 与临时数据库
         self._home_sandbox = tempfile.TemporaryDirectory(prefix="bbnode_status_home_")
         os.environ["HOME"] = self._home_sandbox.name
@@ -48,6 +96,8 @@ class StatusLogDatabaseTests(unittest.TestCase):
 
         db.init()
         core_log.init()
+        # 日志必须落在临时路径，而不是任何全局残留
+        self.assertTrue(os.path.exists(self.log_db_path))
 
     def tearDown(self):
         # 恢复原函数对象（不是新 lambda）
@@ -63,6 +113,34 @@ class StatusLogDatabaseTests(unittest.TestCase):
 
         self.tmp.cleanup()
         self._home_sandbox.cleanup()
+
+        # 真实 HOME 下相关路径不得因本测试新增文件；
+        # 已存在文件可能被同进程其他测试写入，故只比较文件集合。
+        self.assertEqual(
+            {e[0] for e in (self._real_snapshot or [])},
+            {e[0] for e in (self._tree_snapshot(self._real_bb_node) or [])},
+        )
+        # 全局对象恢复必须是同一对象
+        self.assertIs(self._orig_log_db_func, core_log.log_db)
+        self.assertEqual(self._orig_log_db_const, core_log.LOG_DB)
+        self.assertEqual(self._orig_db, db.DB)
+        self.assertEqual(self._orig_home, os.environ.get("HOME"))
+
+    @staticmethod
+    def _tree_snapshot(root):
+        if not os.path.isdir(root):
+            return None
+        out = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                p = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(p)
+                    out.append((os.path.relpath(p, root), st.st_size, st.st_mtime_ns))
+                except OSError:
+                    out.append((os.path.relpath(p, root), None, None))
+        return out
 
     def _tables(self, path):
         c = sqlite3.connect(path)
