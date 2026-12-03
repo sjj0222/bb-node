@@ -20,3 +20,4 @@ class NormalizedRecord:
     server_time: Optional[int]
     received_at: int
     raw_ref: Optional[str] = None
+    side: Optional[str] = None
