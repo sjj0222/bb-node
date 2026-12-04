@@ -252,7 +252,9 @@ class WalConcurrencyTests(unittest.TestCase):
 
         errors = []
         n_readers = 2
-        # Barrier: 两个 Reader 与 Writer 同时就绪，确保真实重叠。
+        # Barrier 只用于让两个 Reader 与 Writer 同时就绪；
+        # 真正的重叠由 writer_done 控制：Reader 必须保持读取事务
+        # 直到 Writer 完成全部 50 次写入并提交。
         barrier = threading.Barrier(n_readers + 1)
         readers_in_tx = [threading.Event() for _ in range(n_readers)]
         writer_done = threading.Event()
@@ -261,12 +263,14 @@ class WalConcurrencyTests(unittest.TestCase):
         def reader(idx):
             try:
                 r = db.connect()
-                # 开启真实读取事务并执行 SELECT，再通知 Writer。
+                # 开启真实读取事务并执行 SELECT，再通知 Writer 可以开始。
                 r.execute("BEGIN")
                 r.execute("SELECT count(*) FROM t").fetchone()
                 readers_in_tx[idx].set()
                 barrier.wait(10)
-                # Writer 写入期间保持读取事务（读旧快照即可）。
+                # 保持读取事务，直到 Writer 完成全部写入。
+                self.assertTrue(writer_done.wait(60))
+                # Writer 提交后仍可读（旧快照），验证连接可用。
                 r.execute("SELECT count(*) FROM t").fetchone()
                 r.commit()
                 r.close()
@@ -376,13 +380,15 @@ class HomeIsolationDecoratorTests(unittest.TestCase):
         orig_db = db.DB
         marker = os.path.join(self.tmp.name, "sandbox_marker")
 
+        changed_db = os.path.join(self.tmp.name, "changed.db")
+
         @_isolate_home
         class Boom(unittest.TestCase):
             def setUp(self):
-                # 记录沙箱路径后抛异常。
+                # 记录沙箱路径，真实修改 db.DB 后抛异常。
                 with open(marker, "w") as f:
                     f.write(os.environ["HOME"])
-                db.DB = os.path.join(self.tmp.name, "x.db") if False else db.DB
+                db.DB = changed_db
                 raise RuntimeError("setup boom")
 
             def test_nothing(self):
@@ -496,6 +502,11 @@ class CollectExceptionSummaryTests(unittest.TestCase):
         self.assertEqual(["今日", "早盘"], calls)
         self.assertFalse(r["success"])
         self.assertEqual(["今日", "早盘"], r["failed"])
+        # 第一阶段原始错误信息完整保留。
+        self.assertEqual("page 2 failed", r["stages"][0][1]["error"])
+        # 第二阶段异常类型与消息完整保留。
+        self.assertIn("RuntimeError", r["stages"][1][1]["error"])
+        self.assertIn("boom", r["stages"][1][1]["error"])
 
 
 if __name__ == "__main__":
