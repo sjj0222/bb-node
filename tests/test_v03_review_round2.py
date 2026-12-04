@@ -27,7 +27,18 @@ def _isolate_home(cls):
         self._orig_db = db.DB
         self._home_sandbox = tempfile.TemporaryDirectory(prefix="bbnode_home_")
         os.environ["HOME"] = self._home_sandbox.name
-        orig_setup(self)
+        try:
+            orig_setup(self)
+        except BaseException:
+            # 原始 setUp 抛异常时 unittest 不会调用 tearDown，
+            # 这里必须自行恢复 HOME、db.DB 并清理临时目录，且不得吞掉异常。
+            db.DB = self._orig_db
+            if self._orig_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = self._orig_home
+            self._home_sandbox.cleanup()
+            raise
 
     def tearDown(self):
         try:

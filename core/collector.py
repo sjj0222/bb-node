@@ -433,7 +433,11 @@ def collect():
     stages = [("今日", 3), ("早盘", 4)]
     results = []
     for label, typ in stages:
-        r = run_type(typ, label)
+        try:
+            r = run_type(typ, label)
+        except Exception as e:
+            # 阶段抛异常：记录失败并继续后续阶段，不吞掉错误信息。
+            r = {"success": False, "error": "%s: %s" % (type(e).__name__, e)}
         results.append((label, r))
         if r.get("success"):
             print(

@@ -251,46 +251,61 @@ class WalConcurrencyTests(unittest.TestCase):
         c.close()
 
         errors = []
-        stop = threading.Event()
-        ready = threading.Event()
+        n_readers = 2
+        # Barrier: 两个 Reader 与 Writer 同时就绪，确保真实重叠。
+        barrier = threading.Barrier(n_readers + 1)
+        readers_in_tx = [threading.Event() for _ in range(n_readers)]
+        writer_done = threading.Event()
         written = []
 
-        def reader():
-            ready.set()
-            while not stop.is_set():
-                try:
-                    r = db.connect()
-                    r.execute("SELECT count(*) FROM t").fetchone()
-                    r.close()
-                except Exception as e:
-                    errors.append(repr(e))
-                    return
+        def reader(idx):
+            try:
+                r = db.connect()
+                # 开启真实读取事务并执行 SELECT，再通知 Writer。
+                r.execute("BEGIN")
+                r.execute("SELECT count(*) FROM t").fetchone()
+                readers_in_tx[idx].set()
+                barrier.wait(10)
+                # Writer 写入期间保持读取事务（读旧快照即可）。
+                r.execute("SELECT count(*) FROM t").fetchone()
+                r.commit()
+                r.close()
+            except Exception as e:
+                errors.append("reader%d: %r" % (idx, e))
 
         def writer():
-            ready.wait(10)
-            for i in range(50):
-                try:
+            try:
+                barrier.wait(10)
+                for i in range(50):
                     w = db.connect()
                     w.execute("INSERT INTO t(v) VALUES (?)", (i,))
                     w.commit()
                     w.close()
                     written.append(i)
-                except Exception as e:
-                    errors.append(repr(e))
-                    return
+                writer_done.set()
+            except Exception as e:
+                errors.append("writer: %r" % e)
 
-        rt = threading.Thread(target=reader)
+        rts = [threading.Thread(target=reader, args=(i,)) for i in range(n_readers)]
         wt = threading.Thread(target=writer)
-        rt.start()
+        for t in rts:
+            t.start()
         wt.start()
-        wt.join(60)
-        stop.set()
-        rt.join(30)
+        wt.join(90)
+        for t in rts:
+            t.join(30)
+        self.assertTrue(writer_done.is_set(), "writer did not finish")
+        for e in readers_in_tx:
+            self.assertTrue(e.is_set(), "reader never entered transaction")
         self.assertEqual([], errors)
         self.assertEqual(50, len(written))
+        self.assertEqual(50, len(set(written)))
         c = db.connect()
         self.assertEqual(50, c.execute("SELECT count(*) FROM t").fetchone()[0])
+        self.assertEqual(50, c.execute("SELECT count(DISTINCT v) FROM t").fetchone()[0])
         c.close()
+        # 临时 DB/WAL/SHM 随 TemporaryDirectory 在 tearDown 清理。
+        self.assertTrue(os.path.exists(self.db_path))
 
 
 @_isolate_home
@@ -343,6 +358,142 @@ class CollectSummaryTests(unittest.TestCase):
     def test_all_fail(self):
         bad = {"success": False, "error": "boom"}
         r = self._collect([bad, dict(bad)])
+        self.assertFalse(r["success"])
+        self.assertEqual(["今日", "早盘"], r["failed"])
+
+
+class HomeIsolationDecoratorTests(unittest.TestCase):
+    """问题1：装饰器在 setUp 异常时的恢复与清理。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_setup_exception_restores_env(self):
+        from tests.test_v03_review_round2 import _isolate_home
+
+        orig_home = os.environ.get("HOME")
+        orig_db = db.DB
+        marker = os.path.join(self.tmp.name, "sandbox_marker")
+
+        @_isolate_home
+        class Boom(unittest.TestCase):
+            def setUp(self):
+                # 记录沙箱路径后抛异常。
+                with open(marker, "w") as f:
+                    f.write(os.environ["HOME"])
+                db.DB = os.path.join(self.tmp.name, "x.db") if False else db.DB
+                raise RuntimeError("setup boom")
+
+            def test_nothing(self):
+                pass
+
+        case = Boom("test_nothing")
+        with self.assertRaises(RuntimeError):
+            case.setUp()
+        self.assertEqual(orig_home, os.environ.get("HOME"))
+        self.assertIs(orig_db, db.DB)
+        with open(marker) as f:
+            sandbox = f.read()
+        self.assertFalse(os.path.exists(sandbox))
+        self.assertIn("bbnode_home_", sandbox)
+
+    def test_normal_teardown_restores_env(self):
+        from tests.test_v03_review_round2 import _isolate_home
+
+        orig_home = os.environ.get("HOME")
+        orig_db = db.DB
+        seen = {}
+
+        @_isolate_home
+        class Ok(unittest.TestCase):
+            def setUp(self):
+                seen["home"] = os.environ.get("HOME")
+                seen["db"] = db.DB
+
+            def test_nothing(self):
+                pass
+
+        case = Ok("test_nothing")
+        case.setUp()
+        self.assertIn("bbnode_home_", seen["home"])
+        case.tearDown()
+        self.assertEqual(orig_home, os.environ.get("HOME"))
+        self.assertIs(orig_db, db.DB)
+        self.assertFalse(os.path.exists(seen["home"]))
+
+
+@_isolate_home
+class CollectExceptionSummaryTests(unittest.TestCase):
+    """问题3：collect() 五场景。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "sum.db")
+        self.old_db = db.DB
+        db.DB = self.db_path
+        db.init()
+
+    def tearDown(self):
+        db.DB = self.old_db
+        self.tmp.cleanup()
+
+    def _collect(self, effects):
+        import core.collector as collector
+        calls = []
+
+        def fake(typ, label):
+            calls.append(label)
+            e = effects[label]
+            if isinstance(e, BaseException):
+                raise e
+            return e
+
+        with mock.patch.object(collector, "init"), \
+             mock.patch.object(collector, "init_mapping"), \
+             mock.patch.object(collector, "init_market_mapping"), \
+             mock.patch.object(collector, "init_unified"), \
+             mock.patch.object(collector, "run_type", side_effect=fake), \
+             mock.patch.object(collector, "error"):
+            r = collector.collect()
+        return r, calls
+
+    OK = {"success": True, "matches": 1, "rows": 1, "unified": 1}
+    BAD = {"success": False, "error": "page 2 failed"}
+
+    def test_A_all_success(self):
+        r, calls = self._collect({"今日": dict(self.OK), "早盘": dict(self.OK)})
+        self.assertEqual(["今日", "早盘"], calls)
+        self.assertTrue(r["success"])
+        self.assertEqual([], r["failed"])
+
+    def test_B_partial_dict(self):
+        r, calls = self._collect({"今日": dict(self.BAD), "早盘": dict(self.OK)})
+        self.assertEqual(["今日", "早盘"], calls)
+        self.assertFalse(r["success"])
+        self.assertEqual(["今日"], r["failed"])
+
+    def test_C_exception_then_success(self):
+        r, calls = self._collect({"今日": RuntimeError("boom"),
+                                  "早盘": dict(self.OK)})
+        self.assertEqual(["今日", "早盘"], calls)
+        self.assertFalse(r["success"])
+        self.assertEqual(["今日"], r["failed"])
+        self.assertIn("RuntimeError", r["stages"][0][1]["error"])
+
+    def test_D_both_exceptions(self):
+        r, calls = self._collect({"今日": RuntimeError("e1"),
+                                  "早盘": ValueError("e2")})
+        self.assertEqual(["今日", "早盘"], calls)
+        self.assertFalse(r["success"])
+        self.assertEqual(["今日", "早盘"], r["failed"])
+        self.assertIn("RuntimeError", r["stages"][0][1]["error"])
+        self.assertIn("ValueError", r["stages"][1][1]["error"])
+
+    def test_E_dict_then_exception(self):
+        r, calls = self._collect({"今日": dict(self.BAD),
+                                  "早盘": RuntimeError("boom")})
+        self.assertEqual(["今日", "早盘"], calls)
         self.assertFalse(r["success"])
         self.assertEqual(["今日", "早盘"], r["failed"])
 
