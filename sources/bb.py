@@ -17,8 +17,9 @@ class BBAdapter:
                 if hashlib.sha256(f.read()).hexdigest() != ref:
                     raise RuntimeError("RAW collision")
             return ref
-        # 原子写入：先写同目录临时文件，flush+fsync 后原子替换。
-        tmp = os.path.join(raw_dir, "." + ref + ".json.tmp")
+        # 原子写入：每次使用唯一临时文件（同目录），避免并发互相覆盖。
+        import uuid
+        tmp = os.path.join(raw_dir, ".%s.%s.tmp" % (ref, uuid.uuid4().hex))
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(text)

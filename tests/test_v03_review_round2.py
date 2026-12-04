@@ -8,16 +8,41 @@ import tempfile
 import unittest
 from unittest import mock
 
-# 在任何项目模块导入之前隔离 HOME，确保 core.collector / core.log 的
-# 导入期副作用（node.json、日志、数据库）只发生在临时目录，
-# 绝不触碰用户真实的 ~/bb_node。
-_HOME_SANDBOX = tempfile.TemporaryDirectory(prefix="bbnode_home_")
-os.environ["HOME"] = _HOME_SANDBOX.name
+# 不在模块导入阶段修改全局 HOME。
+# 需要隔离 HOME 的测试在 setUp 中建立临时 HOME、在 tearDown 中恢复，
+# 导入期初始化行为由独立子进程测试覆盖。
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from database import db
 from sources.bb import BBAdapter
+
+
+def _isolate_home(cls):
+    orig_setup = cls.setUp
+    orig_teardown = cls.tearDown
+
+    def setUp(self):
+        self._orig_home = os.environ.get("HOME")
+        self._orig_db = db.DB
+        self._home_sandbox = tempfile.TemporaryDirectory(prefix="bbnode_home_")
+        os.environ["HOME"] = self._home_sandbox.name
+        orig_setup(self)
+
+    def tearDown(self):
+        try:
+            orig_teardown(self)
+        finally:
+            db.DB = self._orig_db
+            if self._orig_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = self._orig_home
+            self._home_sandbox.cleanup()
+
+    cls.setUp = setUp
+    cls.tearDown = tearDown
+    return cls
 
 
 class RealLegacyMigrationTests(unittest.TestCase):
@@ -100,6 +125,7 @@ class RealLegacyMigrationTests(unittest.TestCase):
         c.close()
 
 
+@_isolate_home
 class CollectorChainTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -108,6 +134,7 @@ class CollectorChainTests(unittest.TestCase):
         self.old_db = db.DB
         db.DB = self.db_path
         db.init()
+        __import__("core.log", fromlist=["init"]).init()
 
     def tearDown(self):
         db.DB = self.old_db
@@ -169,6 +196,7 @@ class CollectorChainTests(unittest.TestCase):
         self.assertEqual(2, finish_mock.call_count)
 
 
+@_isolate_home
 class CollectionTimeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -177,6 +205,7 @@ class CollectionTimeTests(unittest.TestCase):
         self.old_db = db.DB
         db.DB = self.db_path
         db.init()
+        __import__("core.log", fromlist=["init"]).init()
 
     def tearDown(self):
         db.DB = self.old_db
@@ -329,6 +358,7 @@ class ColdStartCollectorTests(unittest.TestCase):
             self.assertGreater(row["finished_at"], 10 ** 12)
 
 
+@_isolate_home
 class CoreDatabaseBoundaryTests(unittest.TestCase):
     """核心库必须严格九张表；日志写入不得改变核心库表集合。"""
 

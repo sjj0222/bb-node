@@ -17,7 +17,7 @@ from mapping.unified_service import unify
 from mapping.db import init_mapping, get_by_source
 from mapping.market_db import init_market_mapping
 from mapping.unified_db import init_unified
-from core.log import start,finish,error
+from core.log import start as log_start, finish as log_finish, error
 
 URL="https://api.infv1.com/v1/match/getList"
 
@@ -332,6 +332,7 @@ def run_type(typ,name):
     c.close()
 
     log_id=start_run("COLLECT",run_id)
+    plog_id=log_start("COLLECT",name)
 
     try:
         try:
@@ -343,6 +344,7 @@ def run_type(typ,name):
                 ADAPTER.save_raw(response,raw_dir())
             error("COLLECT",pe)
             finish_run(log_id,ERROR,error=str(pe)[:200])
+            log_finish(plog_id,ERROR,message=str(pe)[:200])
             c=connect()
             c.execute("""
             UPDATE collection_runs
@@ -389,6 +391,7 @@ def run_type(typ,name):
             log_id,SUCCESS,
             error=None
         )
+        log_finish(plog_id,SUCCESS)
 
         return {
             "run_id":run_id,
@@ -403,6 +406,7 @@ def run_type(typ,name):
     except Exception as e:
         error("COLLECT",e)
         finish_run(log_id,ERROR,error=str(e)[:200])
+        log_finish(plog_id,ERROR,message=str(e)[:200])
         c=connect()
         c.execute("""
         UPDATE collection_runs
@@ -426,21 +430,31 @@ def collect():
     print("=== BB Collector Core ===")
     print("Node:",NODE_ID)
 
-    a=run_type(3,"今日")
-    print(
-        "今日完成：比赛",a["matches"],
-        "盘口",a["rows"],
-        "Unified",a["unified"]
-    )
+    stages = [("今日", 3), ("早盘", 4)]
+    results = []
+    for label, typ in stages:
+        r = run_type(typ, label)
+        results.append((label, r))
+        if r.get("success"):
+            print(
+                label + "完成：比赛", r["matches"],
+                "盘口", r["rows"],
+                "Unified", r["unified"]
+            )
+        else:
+            print(
+                label + "失败：", r.get("error", "unknown error")
+            )
 
-    b=run_type(4,"早盘")
-    print(
-        "早盘完成：比赛",b["matches"],
-        "盘口",b["rows"],
-        "Unified",b["unified"]
-    )
-
-    print("=== 本轮完成 ===")
+    failed = [label for label, r in results if not r.get("success")]
+    if not failed:
+        print("=== 本轮完成：全部成功 ===")
+        return {"success": True, "stages": results, "failed": []}
+    if len(failed) == len(results):
+        print("=== 本轮失败：全部阶段失败 ===")
+        return {"success": False, "stages": results, "failed": failed}
+    print("=== 本轮部分成功：失败阶段 " + ", ".join(failed) + " ===")
+    return {"success": False, "stages": results, "failed": failed}
 
 if __name__=="__main__":
     collect()

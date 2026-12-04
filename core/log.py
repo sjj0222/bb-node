@@ -84,7 +84,7 @@ def start(stage, source=""):
     return run_id
 
 
-def finish(run_id, status="OK", input_count=0,
+def finish(run_id, status="SUCCESS", input_count=0,
            output_count=0, message=""):
     t = int(time.time() * 1000)
     c = _connect()

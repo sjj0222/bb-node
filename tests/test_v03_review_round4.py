@@ -14,6 +14,33 @@ from database import pipeline_runs
 from sources.bb import BBAdapter
 
 
+def _isolate_home(cls):
+    orig_setup = cls.setUp
+    orig_teardown = cls.tearDown
+
+    def setUp(self):
+        self._orig_home = os.environ.get("HOME")
+        self._orig_db = db.DB
+        self._home_sandbox = tempfile.TemporaryDirectory(prefix="bbnode_r4_home_")
+        os.environ["HOME"] = self._home_sandbox.name
+        orig_setup(self)
+
+    def tearDown(self):
+        try:
+            orig_teardown(self)
+        finally:
+            db.DB = self._orig_db
+            if self._orig_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = self._orig_home
+            self._home_sandbox.cleanup()
+
+    cls.setUp = setUp
+    cls.tearDown = tearDown
+    return cls
+
+
 COLD_START_SCRIPT = r'''
 import os, sys, json, sqlite3
 os.environ["HOME"] = sys.argv[1]
@@ -67,6 +94,7 @@ class DbParentDirTests(unittest.TestCase):
         tmp.cleanup()
 
 
+@_isolate_home
 class PageFailureTests(unittest.TestCase):
     """P1-3：第一页成功、第二页 fetch_response 返回 None。"""
 
@@ -77,6 +105,7 @@ class PageFailureTests(unittest.TestCase):
         self.old_db = db.DB
         db.DB = self.db_path
         db.init()
+        __import__("core.log", fromlist=["init"]).init()
 
     def tearDown(self):
         db.DB = self.old_db
@@ -116,6 +145,7 @@ class PageFailureTests(unittest.TestCase):
         self.assertTrue(os.listdir(self.raw_dir))
 
 
+@_isolate_home
 class RawAtomicWriteTests(unittest.TestCase):
     """P2-2：RAW 原子写入与损坏文件处理。"""
 
@@ -154,6 +184,7 @@ class RawAtomicWriteTests(unittest.TestCase):
                               if f.endswith(".tmp")])
 
 
+@_isolate_home
 class WalModeTests(unittest.TestCase):
     """P2-3：确认 WAL 行为与并发读取。"""
 
@@ -181,6 +212,7 @@ class WalModeTests(unittest.TestCase):
             r.close()
 
 
+@_isolate_home
 class PipelineStatusTests(unittest.TestCase):
     """P2-4：状态枚举一致性。"""
 
