@@ -16,6 +16,10 @@ _ORIG_HOME = os.environ.get("HOME")
 _HOME_SANDBOX = tempfile.TemporaryDirectory(prefix="bbnode_r3_import_home_")
 os.environ["HOME"] = _HOME_SANDBOX.name
 
+# 在导入 core.log 之前记录它是否已在 sys.modules 中，
+# 用于区分「本模块触发首次导入（冷启动）」与「已被其他测试提前导入」。
+_CORE_LOG_PRELOADED = "core.log" in sys.modules
+
 from database import db
 from core import log as core_log
 from core import status as core_status
@@ -34,6 +38,9 @@ else:
 _IMPORT_LOG_DB_IN_SANDBOX = _IMPORT_LOG_DB.startswith(_HOME_SANDBOX.name)
 _HOME_SANDBOX.cleanup()
 _SANDBOX_REMOVED = not os.path.exists(_IMPORT_HOME)
+# 冷启动场景：本模块触发了 core.log 首次导入，必须留下数据库创建证据。
+# 非冷启动场景：core.log 已被提前导入，不能用 _SANDBOX_REMOVED 代替创建证据。
+_COLD_START = not _CORE_LOG_PRELOADED
 # core_log.LOG_DB 是模块级常量，清理后指向已删除路径；
 # 恢复为基于当前 HOME 的合理路径，避免后续测试依赖失效路径。
 core_log.LOG_DB = core_log.log_db()
@@ -49,17 +56,29 @@ CORE_TABLES = {
 class ImportIsolationTests(unittest.TestCase):
     """验证 core.log 首次导入发生在临时 HOME，而非真实 HOME。
 
-    兼容两种场景：
-    - 单独运行 round3：本模块是 core.log 的首个导入者，_IMPORT_HOME 必为沙箱。
-    - 被其他测试提前导入：此时 core.log 已在别处导入，改为验证本模块自身
-      的导入期沙箱已建立且日志库落在沙箱内，不要求它是进程内首次导入。
+    区分两种场景：
+    - 冷启动（本模块触发 core.log 首次导入）：必须断言数据库确实创建，
+      即 _IMPORT_LOG_DB_EXISTS is True。
+    - 非冷启动（core.log 已被其他测试提前导入）：明确标记，
+      不用 _SANDBOX_REMOVED 代替数据库创建证据。
     """
+
+    def test_cold_start_or_preloaded_is_explicit(self):
+        # 必须能明确判断本轮属于哪种场景
+        self.assertIsInstance(_COLD_START, bool)
+        self.assertEqual(not _CORE_LOG_PRELOADED, _COLD_START)
 
     def test_first_import_home_was_sandbox(self):
         self.assertIn("bbnode_r3_import_home_", _IMPORT_HOME)
         self.assertTrue(_IMPORT_LOG_DB.startswith(_IMPORT_HOME))
         self.assertTrue(_IMPORT_LOG_DB_IN_SANDBOX)
-        self.assertTrue(_IMPORT_LOG_DB_EXISTS or _SANDBOX_REMOVED)
+        if _COLD_START:
+            # 冷启动：本模块触发首次导入，必须有数据库创建证据
+            self.assertIs(True, _IMPORT_LOG_DB_EXISTS)
+        else:
+            # 非冷启动：core.log 已提前导入，显式标记，不冒用清理证据
+            self.assertIs(True, _CORE_LOG_PRELOADED)
+            self.assertTrue(_SANDBOX_REMOVED)
         # 真实 HOME 下不应因本模块导入而产生日志库
         real_home = _ORIG_HOME or os.path.expanduser("~")
         self.assertFalse(
