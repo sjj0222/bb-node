@@ -229,7 +229,7 @@ class CollectionTimeTests(unittest.TestCase):
             self.assertGreater(row["started_at"], 10**12)
             self.assertGreater(row["finished_at"], 10**12)
             self.assertIsNotNone(row["collection_run_id"])
-        self.assertEqual(pr_rows[0]["status"], "OK")
+        self.assertEqual(pr_rows[0]["status"], "SUCCESS")
         self.assertEqual(pr_rows[1]["status"], "ERROR")
 
     def test_pipeline_runs_times_and_linkage_are_milliseconds(self):
@@ -240,7 +240,7 @@ class CollectionTimeTests(unittest.TestCase):
         c.commit()
         c.close()
         run_id = pipeline_runs.start_run("COLLECT", collection_run_id=1, db=self.db_path)
-        pipeline_runs.finish_run(run_id, "success", db=self.db_path)
+        pipeline_runs.finish_run(run_id, "SUCCESS", db=self.db_path)
         row = pipeline_runs.get_run(run_id, db=self.db_path)
         self.assertEqual(1, row["collection_run_id"])
         self.assertGreater(row["started_at"], 10**12)
@@ -323,7 +323,7 @@ class ColdStartCollectorTests(unittest.TestCase):
             self.assertGreater(row["started_at"], 10 ** 12)
             self.assertGreater(row["finished_at"], 10 ** 12)
         self.assertEqual({r["collection_run_id"] for r in pr}, {r["id"] for r in cr})
-        self.assertEqual(["OK", "ERROR"], [r["status"] for r in pr])
+        self.assertEqual(["SUCCESS", "ERROR"], [r["status"] for r in pr])
         for row in pr:
             self.assertGreater(row["started_at"], 10 ** 12)
             self.assertGreater(row["finished_at"], 10 ** 12)

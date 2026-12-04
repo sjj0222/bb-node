@@ -142,20 +142,20 @@ class PipelineRunTests(TempDb):
         cr.commit()
         cr.close()
         rid = pipeline_runs.start_run("p", collection_run_id=1, db=self.path)
-        pipeline_runs.finish_run(rid, db=self.path)
-        self.assertEqual("success", pipeline_runs.get_run(rid, self.path)["status"])
+        pipeline_runs.finish_run(rid, "SUCCESS", db=self.path)
+        self.assertEqual("SUCCESS", pipeline_runs.get_run(rid, self.path)["status"])
         with self.assertRaises(ValueError):
             pipeline_runs.start_run("bad", collection_run_id=999, db=self.path)
 
     def test_double_finish_is_rejected(self):
         rid = pipeline_runs.start_run("p", db=self.path)
-        pipeline_runs.finish_run(rid, db=self.path)
+        pipeline_runs.finish_run(rid, "SUCCESS", db=self.path)
         with self.assertRaises(ValueError):
-            pipeline_runs.finish_run(rid, db=self.path)
+            pipeline_runs.finish_run(rid, "SUCCESS", db=self.path)
 
     def test_times_are_milliseconds(self):
         rid = pipeline_runs.start_run("p", db=self.path)
-        pipeline_runs.finish_run(rid, db=self.path)
+        pipeline_runs.finish_run(rid, "SUCCESS", db=self.path)
         row = pipeline_runs.get_run(rid, self.path)
         self.assertGreater(row["started_at"], 10**12)
         self.assertGreater(row["finished_at"], 10**12)

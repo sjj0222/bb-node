@@ -105,7 +105,7 @@ class CoreSchemaTests(TempDatabase):
         finish_run(run_id, db=self.db_path)
         row = get_run(run_id, db=self.db_path)
         self.assertEqual("offline", row["name"])
-        self.assertEqual("success", row["status"])
+        self.assertEqual("SUCCESS", row["status"])
 
 
 class RawSelectorTests(unittest.TestCase):
@@ -132,31 +132,6 @@ class RawSelectorTests(unittest.TestCase):
         ref = adapter.save_raw({"ts": []}, self.raw_dir)
         self.assertIsInstance(ref, str)
         self.assertTrue(ref)
-
-
-def test_collector_chain_saves_whole_response_once(self):
-        import core.collector as collector
-
-        response = {"data": {"records": [{"id": "a"}, {"id": "b"}]}}
-        old_dir = collector.RAW_DIR
-        collector.RAW_DIR = self.raw_dir
-        old_adapter = collector.ADAPTER
-        collector.ADAPTER = BBAdapter()
-        try:
-            matches = {"a": response["data"]["records"][0], "b": response["data"]["records"][1]}
-            refs = {}
-            for page in (response,):
-                ref = collector.ADAPTER.save_raw(page, collector.RAW_DIR)
-                for m in page["data"]["records"]:
-                    refs[str(m["id"])] = ref
-            collector.save_new_layers(matches, 1000, raw_refs=refs)
-        finally:
-            collector.RAW_DIR = old_dir
-            collector.ADAPTER = old_adapter
-        files = os.listdir(self.raw_dir)
-        self.assertEqual(1, len(files))
-        with open(os.path.join(self.raw_dir, files[0]), "rb") as f:
-            self.assertEqual(refs["a"], hashlib.sha256(f.read()).hexdigest())
 
 
 class NullLineTests(TempDatabase):

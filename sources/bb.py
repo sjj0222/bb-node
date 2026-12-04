@@ -9,7 +9,6 @@ class BBAdapter:
 
     def save_raw(self, match, raw_dir):
         os.makedirs(raw_dir, exist_ok=True)
-        mid = str(match.get("id"))
         text = json.dumps(match, ensure_ascii=False, sort_keys=True)
         ref = hashlib.sha256(text.encode()).hexdigest()
         path = os.path.join(raw_dir, ref + ".json")
@@ -17,9 +16,21 @@ class BBAdapter:
             with open(path, "rb") as f:
                 if hashlib.sha256(f.read()).hexdigest() != ref:
                     raise RuntimeError("RAW collision")
-        else:
-            with open(path, "w", encoding="utf-8") as f:
+            return ref
+        # 原子写入：先写同目录临时文件，flush+fsync 后原子替换。
+        tmp = os.path.join(raw_dir, "." + ref + ".json.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
                 f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            with open(tmp, "rb") as f:
+                if hashlib.sha256(f.read()).hexdigest() != ref:
+                    raise RuntimeError("RAW write verification failed")
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         return ref
 
     def normalize(self, match, received_at, raw_ref=None):

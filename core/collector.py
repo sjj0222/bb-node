@@ -9,7 +9,7 @@ ROOT = base_dir()
 sys.path.insert(0, ROOT)
 
 from database.db import connect,init,data_hash
-from database.pipeline_runs import start_run,finish_run
+from database.pipeline_runs import start_run,finish_run,SUCCESS,ERROR
 from sources.bb import BBAdapter
 from mapping.match import make_canonical_id
 from mapping.service import auto_map
@@ -105,6 +105,10 @@ def fetch_response(page,typ):
 
     return None
 
+class PageFetchError(RuntimeError):
+    """Raised when a page fails after retries; carries the page number."""
+
+
 def fetch(typ,name):
     responses=[]
     matches={}
@@ -117,7 +121,9 @@ def fetch(typ,name):
 
         if not j:
             print(name,"失败",flush=True)
-            break
+            err = PageFetchError("page %d failed after retries" % page)
+            err.responses = responses
+            raise err
 
         responses.append(j)
 
@@ -328,7 +334,33 @@ def run_type(typ,name):
     log_id=start_run("COLLECT",run_id)
 
     try:
-        matches,responses=fetch(typ,name)
+        try:
+            matches,responses=fetch(typ,name)
+        except PageFetchError as pe:
+            # 分页失败：保存已取得的完整响应 RAW（不静默丢弃），
+            # 但整个采集按失败处理，不标记完整成功。
+            for response in getattr(pe, "responses", None) or []:
+                ADAPTER.save_raw(response,raw_dir())
+            error("COLLECT",pe)
+            finish_run(log_id,ERROR,error=str(pe)[:200])
+            c=connect()
+            c.execute("""
+            UPDATE collection_runs
+            SET finished_at=?,success=0,error=?
+            WHERE id=?
+            """,(int(time.time()*1000),str(pe)[:500],run_id))
+            c.commit()
+            c.close()
+            return {
+                "run_id":run_id,
+                "source":name,
+                "matches":0,
+                "rows":0,
+                "normalized":0,
+                "unified":0,
+                "success":False,
+                "error":str(pe)[:200],
+            }
 
         raw_refs={}
         for response in responses:
@@ -354,7 +386,7 @@ def run_type(typ,name):
         )
 
         finish_run(
-            log_id,"OK",
+            log_id,SUCCESS,
             error=None
         )
 
@@ -370,7 +402,7 @@ def run_type(typ,name):
 
     except Exception as e:
         error("COLLECT",e)
-        finish_run(log_id,"ERROR",error=str(e)[:200])
+        finish_run(log_id,ERROR,error=str(e)[:200])
         c=connect()
         c.execute("""
         UPDATE collection_runs

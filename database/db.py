@@ -160,8 +160,13 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_runs_time ON pipeline_runs(started_at);
 
 
 def connect(db=None):
-    c = sqlite3.connect(db or DB)
+    path = db or DB
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    c = sqlite3.connect(path)
     c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA foreign_keys=ON")
     return c
 

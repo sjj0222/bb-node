@@ -1,6 +1,11 @@
 import time
 from database.db import connect
 
+# V0.3 统一状态枚举（大写），供 pipeline_runs / pipeline_logs / status 共用。
+RUNNING = "RUNNING"
+SUCCESS = "SUCCESS"
+ERROR = "ERROR"
+
 
 def start_run(name, collection_run_id=None, db=None):
     c = connect(db)
@@ -13,7 +18,7 @@ def start_run(name, collection_run_id=None, db=None):
             raise ValueError("unknown collection_run_id")
     cur = c.execute(
         "INSERT INTO pipeline_runs(name,status,started_at,collection_run_id) VALUES (?,?,?,?)",
-        (name, "running", int(time.time() * 1000), collection_run_id),
+        (name, RUNNING, int(time.time() * 1000), collection_run_id),
     )
     run_id = cur.lastrowid
     c.commit()
@@ -21,7 +26,9 @@ def start_run(name, collection_run_id=None, db=None):
     return run_id
 
 
-def finish_run(run_id, status="success", error=None, db=None):
+def finish_run(run_id, status=SUCCESS, error=None, db=None):
+    if status not in (SUCCESS, ERROR):
+        raise ValueError("invalid pipeline status: %r" % (status,))
     c = connect(db)
     row = c.execute(
         "SELECT status FROM pipeline_runs WHERE id=?", (run_id,)
@@ -29,7 +36,7 @@ def finish_run(run_id, status="success", error=None, db=None):
     if row is None:
         c.close()
         raise ValueError("unknown pipeline run")
-    if row["status"] != "running":
+    if row["status"] != RUNNING:
         c.close()
         raise ValueError("pipeline run already finished")
     c.execute(
